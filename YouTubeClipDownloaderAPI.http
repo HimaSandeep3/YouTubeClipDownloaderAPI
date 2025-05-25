@@ -1,0 +1,6 @@
+@YouTubeClipDownloaderAPI_HostAddress = http://localhost:5004
+
+GET {{YouTubeClipDownloaderAPI_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
