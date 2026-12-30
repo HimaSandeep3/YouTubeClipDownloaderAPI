@@ -20,9 +20,10 @@ builder.WebHost.ConfigureKestrel(kestrel => kestrel.Limits.MaxRequestBodySize = 
 builder.Services.Configure<FormOptions>(form => form.MultipartBodyLengthLimit = maxRequestBytes);
 
 builder.Services.AddProblemDetails();
+builder.Services.AddHealthChecks();
 builder.Services.AddRateLimiter(limiter => ClipLimits.Configure(limiter, limits));
 
-// ? CORS configuration for both local and deployed frontend
+// CORS configuration for both local and deployed frontend
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("AllowReactApp", policy =>
@@ -43,14 +44,14 @@ WorkFolder.DeleteLeftovers(app.Logger);
 
 app.UseExceptionHandler();
 
-// ? Use Swagger only in development
+// Use Swagger only in development
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
     app.UseSwaggerUI();
 }
 
-// ? Use CORS globally
+// Use CORS globally
 app.UseCors("AllowReactApp");
 
 app.UseHttpsRedirection();
@@ -67,5 +68,6 @@ app.UseRateLimiter();
 app.UseAuthorization();
 
 app.MapControllers();
+app.MapHealthChecks("/health");
 
 app.Run();
