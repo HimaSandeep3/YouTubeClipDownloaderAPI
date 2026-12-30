@@ -14,9 +14,13 @@ builder.Services.Configure<ClipOptions>(clipSettings);
 builder.Services.AddSingleton<FfmpegService>();
 
 // Stop oversized uploads early, leaving 1 MB for the other form fields
-var maxRequestBytes = (clipSettings.Get<ClipOptions>() ?? new ClipOptions()).MaxFileSizeBytes + 1024 * 1024;
+var limits = clipSettings.Get<ClipOptions>() ?? new ClipOptions();
+var maxRequestBytes = limits.MaxFileSizeBytes + 1024 * 1024;
 builder.WebHost.ConfigureKestrel(kestrel => kestrel.Limits.MaxRequestBodySize = maxRequestBytes);
 builder.Services.Configure<FormOptions>(form => form.MultipartBodyLengthLimit = maxRequestBytes);
+
+builder.Services.AddProblemDetails();
+builder.Services.AddRateLimiter(limiter => ClipLimits.Configure(limiter, limits));
 
 // ? CORS configuration for both local and deployed frontend
 builder.Services.AddCors(options =>
@@ -35,6 +39,10 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
+WorkFolder.DeleteLeftovers(app.Logger);
+
+app.UseExceptionHandler();
+
 // ? Use Swagger only in development
 if (app.Environment.IsDevelopment())
 {
@@ -46,6 +54,16 @@ if (app.Environment.IsDevelopment())
 app.UseCors("AllowReactApp");
 
 app.UseHttpsRedirection();
+
+app.Use(async (context, next) =>
+{
+    if (ClipLimits.IsClipRequest(context) && context.Request.ContentLength > maxRequestBytes)
+        await Results.Problem($"The video can be up to {limits.MaxFileSizeMb} MB.",
+            statusCode: StatusCodes.Status413PayloadTooLarge).ExecuteAsync(context);
+    else
+        await next();
+});
+app.UseRateLimiter();
 app.UseAuthorization();
 
 app.MapControllers();

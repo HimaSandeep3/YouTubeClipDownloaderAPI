@@ -7,16 +7,14 @@ namespace YouTubeClipDownloaderAPI.Controllers
 {
     [ApiController]
     [Route("api/[controller]")]
-    public class ClipsController(FfmpegService ffmpeg, IOptions<ClipOptions> options) : ControllerBase
+    public class ClipsController(FfmpegService ffmpeg, IOptions<ClipOptions> options, ILogger<ClipsController> logger) : ControllerBase
     {
         // Browsers round the video length, so an end time slightly past the end is accepted
         private static readonly TimeSpan EndTolerance = TimeSpan.FromSeconds(0.5);
 
-        private static readonly string WorkFolder = Path.Combine(Path.GetTempPath(), "clip-maker");
-
         [HttpPost]
         [Consumes("multipart/form-data")]
-        public async Task<IActionResult> CreateClip([FromForm] ClipRequest request)
+        public async Task<IActionResult> CreateClip([FromForm] ClipRequest request, CancellationToken cancellationToken)
         {
             var limits = options.Value;
             var video = request.Video!;
@@ -37,40 +35,45 @@ namespace YouTubeClipDownloaderAPI.Controllers
             if (!FfmpegService.AllowedExtensions.Contains(Path.GetExtension(video.FileName)))
                 return Invalid(nameof(request.Video), FfmpegService.TypeHelp);
 
+            // Deleted once the response has been sent, or has failed
+            var folder = new WorkFolder(logger);
+            Response.RegisterForDispose(folder);
+
             // The uploaded file name is never used on disk
-            Directory.CreateDirectory(WorkFolder);
-            var id = Guid.NewGuid().ToString("N");
-            var inputPath = Path.Combine(WorkFolder, $"{id}-input");
-            var outputPath = Path.Combine(WorkFolder, $"{id}-clip.mp4");
-            var completed = false;
+            var inputPath = folder.File("input");
+            var outputPath = folder.File("clip.mp4");
 
             try
             {
                 await using (var input = System.IO.File.Create(inputPath))
-                    await video.CopyToAsync(input);
+                    await video.CopyToAsync(input, cancellationToken);
 
-                var duration = await ffmpeg.GetVideoDurationAsync(inputPath);
-                if (duration is null)
-                    return Invalid(nameof(request.Video), $"The file could not be read as a video. {FfmpegService.TypeHelp}");
-                if (duration > TimeSpan.FromMinutes(limits.MaxVideoMinutes))
-                    return Invalid(nameof(request.Video), $"The video can be up to {limits.MaxVideoMinutes} minutes long.");
-                if (start >= duration)
-                    return Invalid(nameof(request.StartTime), "The start time is after the end of the video.");
-                if (end > duration + EndTolerance)
-                    return Invalid(nameof(request.EndTime), "The end time is after the end of the video.");
+                using (await ffmpeg.WaitForTurnAsync(cancellationToken))
+                {
+                    var duration = await ffmpeg.GetVideoDurationAsync(inputPath, cancellationToken);
+                    if (duration is null)
+                        return Invalid(nameof(request.Video), $"The file could not be read as a video. {FfmpegService.TypeHelp}");
+                    if (duration > TimeSpan.FromMinutes(limits.MaxVideoMinutes))
+                        return Invalid(nameof(request.Video), $"The video can be up to {limits.MaxVideoMinutes} minutes long.");
+                    if (start >= duration)
+                        return Invalid(nameof(request.StartTime), "The start time is after the end of the video.");
+                    if (end > duration + EndTolerance)
+                        return Invalid(nameof(request.EndTime), "The end time is after the end of the video.");
 
-                if (!await ffmpeg.CreateClipAsync(inputPath, outputPath, start, end - start, request.NormalizeAudio))
-                    return Problem("The clip could not be created.");
+                    await ffmpeg.CreateClipAsync(inputPath, outputPath, start, end - start, request.NormalizeAudio, cancellationToken);
+                }
 
-                var clip = new FileStream(outputPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920,
-                    FileOptions.Asynchronous | FileOptions.DeleteOnClose);
-                completed = true;
-                return File(clip, "video/mp4", $"clip-{id}.mp4");
-            }
-            finally
-            {
                 System.IO.File.Delete(inputPath);
-                if (!completed) System.IO.File.Delete(outputPath);
+                return PhysicalFile(outputPath, "video/mp4", $"clip-{DateTime.UtcNow:yyyyMMdd-HHmmss}.mp4");
+            }
+            catch (ClipException ex)
+            {
+                return Problem(ex.Message, statusCode: ex.StatusCode);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                logger.LogInformation("The visitor left before the clip was ready");
+                return new EmptyResult();
             }
         }
 

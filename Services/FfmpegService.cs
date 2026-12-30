@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using Microsoft.Extensions.Options;
@@ -15,8 +16,18 @@ namespace YouTubeClipDownloaderAPI.Services
         // Without these limits, a playlist disguised as a video could make ffmpeg open other files or web addresses
         private static readonly string[] SafeInput = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska"];
 
+        private readonly SemaphoreSlim _jobs = new(options.Value.MaxParallelJobs);
+
+        /// <summary>Waits until a video can be processed. Dispose the result to let the next one start.</summary>
+        public async Task<IDisposable> WaitForTurnAsync(CancellationToken cancellationToken)
+        {
+            if (!await _jobs.WaitAsync(TimeSpan.FromSeconds(options.Value.MaxQueueSeconds), cancellationToken))
+                throw new ClipException(StatusCodes.Status503ServiceUnavailable, "The server is busy. Please try again in a few minutes.");
+            return new Turn(_jobs);
+        }
+
         /// <summary>Returns null when the file is not a supported video.</summary>
-        public async Task<TimeSpan?> GetVideoDurationAsync(string path)
+        public async Task<TimeSpan?> GetVideoDurationAsync(string path, CancellationToken cancellationToken)
         {
             var (succeeded, output) = await RunAsync(options.Value.FfprobePath,
             [
@@ -25,7 +36,7 @@ namespace YouTubeClipDownloaderAPI.Services
                 "-show_entries", "stream=codec_type:format=duration",
                 "-of", "default=noprint_wrappers=1",
                 path
-            ]);
+            ], options.Value.ProbeTimeoutSeconds, cancellationToken);
             if (!succeeded) return null;
 
             var lines = output.Split('\n', StringSplitOptions.TrimEntries);
@@ -37,7 +48,8 @@ namespace YouTubeClipDownloaderAPI.Services
                     : null;
         }
 
-        public async Task<bool> CreateClipAsync(string inputPath, string outputPath, TimeSpan start, TimeSpan length, bool normalizeAudio)
+        public async Task CreateClipAsync(string inputPath, string outputPath, TimeSpan start, TimeSpan length,
+            bool normalizeAudio, CancellationToken cancellationToken)
         {
             // Encoding again, instead of copying, makes the cut exact and the MP4 playable on all common devices
             List<string> arguments =
@@ -52,13 +64,15 @@ namespace YouTubeClipDownloaderAPI.Services
             if (normalizeAudio) arguments.AddRange(["-af", "loudnorm"]);
             arguments.AddRange(["-movflags", "+faststart", outputPath]);
 
-            var (succeeded, _) = await RunAsync(options.Value.FfmpegPath, arguments);
-            return succeeded && File.Exists(outputPath);
+            var (succeeded, _) = await RunAsync(options.Value.FfmpegPath, arguments, options.Value.ClipTimeoutSeconds, cancellationToken);
+            if (!succeeded || !File.Exists(outputPath))
+                throw new ClipException(StatusCodes.Status422UnprocessableEntity, "The clip could not be created. The video may be damaged.");
         }
 
         private static string Seconds(TimeSpan time) => time.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture);
 
-        private async Task<(bool Succeeded, string Output)> RunAsync(string fileName, IEnumerable<string> arguments)
+        private async Task<(bool Succeeded, string Output)> RunAsync(string fileName, IEnumerable<string> arguments,
+            int timeoutSeconds, CancellationToken cancellationToken)
         {
             var startInfo = new ProcessStartInfo(fileName)
             {
@@ -69,15 +83,46 @@ namespace YouTubeClipDownloaderAPI.Services
             };
             foreach (var argument in arguments) startInfo.ArgumentList.Add(argument);
 
-            using var process = Process.Start(startInfo)!;
+            using var process = new Process { StartInfo = startInfo };
+            try
+            {
+                process.Start();
+            }
+            catch (Win32Exception ex)
+            {
+                logger.LogError(ex, "{Program} could not be started. Is ffmpeg installed?", fileName);
+                throw new ClipException(StatusCodes.Status503ServiceUnavailable, "Video processing is not available on this server right now.");
+            }
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+
             // Both streams are read together because a full, unread stream would block the process
             var output = process.StandardOutput.ReadToEndAsync();
             var error = process.StandardError.ReadToEndAsync();
-            await Task.WhenAll(output, error, process.WaitForExitAsync());
+            try
+            {
+                await process.WaitForExitAsync(timeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                process.Kill(entireProcessTree: true);
+                // The files can only be deleted after the process has fully stopped
+                await process.WaitForExitAsync(CancellationToken.None);
+                cancellationToken.ThrowIfCancellationRequested();
+
+                logger.LogWarning("{Program} was stopped after {Seconds} seconds", fileName, timeoutSeconds);
+                throw new ClipException(StatusCodes.Status503ServiceUnavailable, "The video took too long to process. Try a shorter clip.");
+            }
 
             if (process.ExitCode != 0)
                 logger.LogWarning("{Program} failed with exit code {ExitCode}: {Error}", fileName, process.ExitCode, await error);
             return (process.ExitCode == 0, await output);
+        }
+
+        private sealed class Turn(SemaphoreSlim jobs) : IDisposable
+        {
+            public void Dispose() => jobs.Release();
         }
     }
 }
