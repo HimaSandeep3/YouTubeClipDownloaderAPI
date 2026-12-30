@@ -48,16 +48,16 @@ namespace YouTubeClipDownloaderAPI.Services
                     : null;
         }
 
-        public async Task CreateClipAsync(string inputPath, string outputPath, TimeSpan start, TimeSpan length,
+        public async Task CreateClipAsync(string inputPath, string outputPath, ClipRange clip, ClipFormat format,
             bool normalizeAudio, CancellationToken cancellationToken)
         {
             // Encoding again, instead of copying, makes the cut exact and the MP4 playable on all common devices
             List<string> arguments =
             [
                 "-nostdin", "-v", "error", "-y", .. SafeInput,
-                "-ss", Seconds(start), "-i", inputPath, "-t", Seconds(length),
+                "-ss", Seconds(clip.Start), "-i", inputPath, "-t", Seconds(clip.Length),
                 "-map", "0:V:0", "-map", "0:a:0?",
-                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-vf", VideoFilter(format),
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "192k", "-ar", "48000"
             ];
@@ -67,6 +67,26 @@ namespace YouTubeClipDownloaderAPI.Services
             var (succeeded, _) = await RunAsync(options.Value.FfmpegPath, arguments, options.Value.ClipTimeoutSeconds, cancellationToken);
             if (!succeeded || !File.Exists(outputPath))
                 throw new ClipException(StatusCodes.Status422UnprocessableEntity, "The clip could not be created. The video may be damaged.");
+        }
+
+        private static string VideoFilter(ClipFormat format)
+        {
+            // Some videos store stretched pixels, which must be corrected before changing the shape
+            const string squarePixels = "scale=iw*sar:ih,setsar=1";
+            const string fill = "force_original_aspect_ratio=increase:force_divisible_by=2";
+            const string fit = "force_original_aspect_ratio=decrease:force_divisible_by=2";
+
+            return format switch
+            {
+                // The background is blurred at a small size because that is much faster and looks the same
+                ClipFormat.ShortsBlur =>
+                    $"{squarePixels},split[back][front];" +
+                    $"[back]scale=270:480:{fill},crop=270:480,boxblur=10:2,scale=1080:1920,setsar=1[blurred];" +
+                    $"[front]scale=1080:1920:{fit},setsar=1[video];" +
+                    "[blurred][video]overlay=(W-w)/2:(H-h)/2",
+                ClipFormat.ShortsCrop => $"{squarePixels},scale=1080:1920:{fill},crop=1080:1920,setsar=1",
+                _ => "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+            };
         }
 
         private static string Seconds(TimeSpan time) => time.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture);

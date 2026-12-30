@@ -14,6 +14,8 @@ namespace YouTubeClipDownloaderAPI.Models
         [Required]
         public List<string?>? EndTime { get; set; }
 
+        public ClipFormat Format { get; set; } = ClipFormat.Original;
+
         public bool NormalizeAudio { get; set; } = false;
     }
 }

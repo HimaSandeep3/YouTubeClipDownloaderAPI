@@ -21,7 +21,7 @@ namespace YouTubeClipDownloaderAPI.Controllers
             var limits = options.Value;
             var video = request.Video!;
 
-            var clips = ReadClips(request.StartTime!, request.EndTime!);
+            var clips = ReadClips(request.StartTime!, request.EndTime!, request.Format);
             if (!ModelState.IsValid) return ValidationProblem();
 
             if (video.Length == 0)
@@ -63,7 +63,7 @@ namespace YouTubeClipDownloaderAPI.Controllers
                     if (!ModelState.IsValid) return ValidationProblem();
 
                     for (var i = 0; i < clips.Count; i++)
-                        await ffmpeg.CreateClipAsync(inputPath, clipPaths[i], clips[i].Start, clips[i].Length, request.NormalizeAudio, cancellationToken);
+                        await ffmpeg.CreateClipAsync(inputPath, clipPaths[i], clips[i], request.Format, request.NormalizeAudio, cancellationToken);
                 }
 
                 System.IO.File.Delete(inputPath);
@@ -88,11 +88,12 @@ namespace YouTubeClipDownloaderAPI.Controllers
         }
 
         /// <summary>Reads all clip times, adding every problem found to ModelState.</summary>
-        private List<ClipRange> ReadClips(List<string?> startTimes, List<string?> endTimes)
+        private List<ClipRange> ReadClips(List<string?> startTimes, List<string?> endTimes, ClipFormat format)
         {
             const string startField = nameof(ClipRequest.StartTime), endField = nameof(ClipRequest.EndTime);
             var limits = options.Value;
             var clips = new List<ClipRange>();
+            var (clipName, maxMinutes) = format == ClipFormat.Original ? ("clip", limits.MaxClipMinutes) : ("Short", limits.MaxShortsMinutes);
 
             if (startTimes.Count != endTimes.Count)
             {
@@ -116,8 +117,8 @@ namespace YouTubeClipDownloaderAPI.Controllers
 
                 if (end <= start)
                     AddClipError(endField, i, startTimes.Count, "The end time must be after the start time.");
-                else if (end - start > TimeSpan.FromMinutes(limits.MaxClipMinutes))
-                    AddClipError(endField, i, startTimes.Count, $"A clip can be up to {limits.MaxClipMinutes} minutes long.");
+                else if (end - start > TimeSpan.FromMinutes(maxMinutes))
+                    AddClipError(endField, i, startTimes.Count, $"A {clipName} can be up to {maxMinutes} minutes long.");
                 else
                     clips.Add(new ClipRange(start, end));
             }

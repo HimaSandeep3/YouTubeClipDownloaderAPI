@@ -68,6 +68,41 @@ namespace YouTubeClipDownloaderAPI.Tests
         }
 
         [Theory]
+        [InlineData("tall")]
+        [InlineData("99")]
+        public async Task RejectsUnknownFormats(string format)
+        {
+            using var app = new ClipApp();
+            await AssertRejected(await app.Send("video.mp4", SomeBytes, ["0"], ["1"], format), HttpStatusCode.BadRequest, "Format");
+        }
+
+        [Theory]
+        [InlineData("ShortsBlur")]
+        [InlineData("ShortsCrop")]
+        public async Task RejectsLongShorts(string format)
+        {
+            using var app = new ClipApp();
+            await AssertRejected(await app.Send("video.mp4", SomeBytes, ["0"], ["3:01"], format), HttpStatusCode.BadRequest, "A Short can be up to 3 minutes");
+        }
+
+        [Theory]
+        [InlineData("Original", "321x241", "320x240")]
+        [InlineData("ShortsBlur", "321x241", "1080x1920")]
+        [InlineData("ShortsCrop", "321x241", "1080x1920")]
+        [InlineData("ShortsBlur", "240x640", "1080x1920")]
+        [InlineData("ShortsCrop", "240x640", "1080x1920")]
+        public async Task MakesTheChosenShape(string format, string inputSize, string expectedSize)
+        {
+            Assert.SkipUnless(IsInstalled("ffmpeg"), "ffmpeg is not installed");
+            using var app = new ClipApp();
+
+            var response = await app.Send("video.mp4", await CreateVideo(seconds: 2, inputSize), ["0"], ["1"], format);
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(expectedSize, await ReadSize(await response.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken)));
+        }
+
+        [Theory]
         [InlineData("program.exe")]
         [InlineData("playlist.m3u8")]
         [InlineData("video.mp4.txt")]
@@ -132,19 +167,42 @@ namespace YouTubeClipDownloaderAPI.Tests
             Assert.Contains(message, await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
         }
 
-        private static async Task<byte[]> CreateVideo(int seconds)
+        private static async Task<byte[]> CreateVideo(int seconds, string size = "320x240")
         {
-            var path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.mp4");
+            var path = TempVideoPath();
             try
             {
-                using var process = Process.Start("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", $"testsrc2=s=320x240:d={seconds}", path]);
-                await process.WaitForExitAsync(TestContext.Current.CancellationToken);
+                await Run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", $"testsrc2=s={size}:d={seconds}", "-pix_fmt", "yuv444p", path);
                 return await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken);
             }
             finally
             {
                 File.Delete(path);
             }
+        }
+
+        private static async Task<string> ReadSize(byte[] video)
+        {
+            var path = TempVideoPath();
+            try
+            {
+                await File.WriteAllBytesAsync(path, video, TestContext.Current.CancellationToken);
+                return await Run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", path);
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+        }
+
+        private static string TempVideoPath() => Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.mp4");
+
+        private static async Task<string> Run(string program, params string[] arguments)
+        {
+            using var process = Process.Start(new ProcessStartInfo(program, arguments) { RedirectStandardOutput = true })!;
+            var output = await process.StandardOutput.ReadToEndAsync(TestContext.Current.CancellationToken);
+            await process.WaitForExitAsync(TestContext.Current.CancellationToken);
+            return output.Trim();
         }
 
         private static bool IsInstalled(string program) =>
@@ -158,14 +216,15 @@ namespace YouTubeClipDownloaderAPI.Tests
                 foreach (var (name, value) in settings) host.UseSetting($"Clips:{name}", value);
             });
 
-            public Task<HttpResponseMessage> Send(string? fileName, byte[] video,             string? start = "0", string? end = "10") =>
-                            Send(fileName, video, start is null ? [] : [start], end is null ? [] : [end]);
+            public Task<HttpResponseMessage> Send(string? fileName, byte[] video, string? start = "0", string? end = "10") =>
+                Send(fileName, video, start is null ? [] : [start], end is null ? [] : [end]);
 
-                        public Task<HttpResponseMessage> Send(string? fileName, byte[] video, string[] starts, string[] ends)
+            public Task<HttpResponseMessage> Send(string? fileName, byte[] video, string[] starts, string[] ends, string? format = null)
             {
                 var form = new MultipartFormDataContent();
-                            foreach (var start in starts) form.Add(new StringContent(start), "startTime");
-                            foreach (var end in ends) form.Add(new StringContent(end), "endTime");
+                foreach (var start in starts) form.Add(new StringContent(start), "startTime");
+                foreach (var end in ends) form.Add(new StringContent(end), "endTime");
+                if (format is not null) form.Add(new StringContent(format), "format");
                 if (fileName is not null)
                 {
                     var file = new ByteArrayContent(video);
