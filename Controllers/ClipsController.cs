@@ -8,12 +8,13 @@ namespace YouTubeClipDownloaderAPI.Controllers
 {
     [ApiController]
     [Route("api/[controller]")]
-    public class ClipsController(FfmpegService ffmpeg, IOptions<ClipOptions> options, ILogger<ClipsController> logger) : ControllerBase
+    public class ClipsController(FfmpegService ffmpeg, SpeechService speech, IOptions<ClipOptions> options,
+        ILogger<ClipsController> logger) : ControllerBase
     {
         // Browsers round the video length, so an end time slightly past the end is accepted
         private static readonly TimeSpan EndTolerance = TimeSpan.FromSeconds(0.5);
 
-        /// <summary>Returns an MP4 for one clip, or a ZIP file for several clips.</summary>
+        /// <summary>Returns an MP4 for one clip, or a ZIP file for several clips or SRT captions.</summary>
         [HttpPost]
         [Consumes("multipart/form-data")]
         public async Task<IActionResult> CreateClips([FromForm] ClipRequest request, CancellationToken cancellationToken)
@@ -39,9 +40,12 @@ namespace YouTubeClipDownloaderAPI.Controllers
             var inputPath = folder.File("input");
             var clipsFolder = Directory.CreateDirectory(folder.File("clips")).FullName;
             var clipPaths = clips.Select((clip, index) => Path.Combine(clipsFolder, FileName(clip, index))).ToList();
+            var captionFiles = new string?[clips.Count];
 
             try
             {
+                if (request.Captions != CaptionChoice.None) speech.CheckIsSetUp();
+
                 await using (var input = System.IO.File.Create(inputPath))
                     await video.CopyToAsync(input, cancellationToken);
 
@@ -62,13 +66,17 @@ namespace YouTubeClipDownloaderAPI.Controllers
                     }
                     if (!ModelState.IsValid) return ValidationProblem();
 
+                    // Captions come first because they can fail, and making the videos takes longer
+                    if (request.Captions != CaptionChoice.None)
+                        captionFiles = await CreateCaptionsAsync(request, clips, clipPaths, inputPath, folder, cancellationToken);
+
                     for (var i = 0; i < clips.Count; i++)
-                        await ffmpeg.CreateClipAsync(inputPath, clipPaths[i], clips[i], request.Format, request.NormalizeAudio, cancellationToken);
+                        await ffmpeg.CreateClipAsync(inputPath, clipPaths[i], clips[i], request.Format, captionFiles[i], request.NormalizeAudio, cancellationToken);
                 }
 
                 System.IO.File.Delete(inputPath);
                 var time = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss");
-                if (clips.Count == 1)
+                if (clips.Count == 1 && request.Captions is (CaptionChoice.None or CaptionChoice.OnVideo))
                     return PhysicalFile(clipPaths[0], "video/mp4", $"clip-{time}.mp4");
 
                 // Videos are already compressed, so compressing them again would only take time
@@ -85,6 +93,42 @@ namespace YouTubeClipDownloaderAPI.Controllers
                 logger.LogInformation("The visitor left before the clips were ready");
                 return new EmptyResult();
             }
+        }
+
+        /// <summary>Saves SRT files next to the clips if asked. Returns the files to draw on each clip, if any.</summary>
+        private async Task<string?[]> CreateCaptionsAsync(ClipRequest request, List<ClipRange> clips, List<string> clipPaths,
+            string inputPath, WorkFolder folder, CancellationToken cancellationToken)
+        {
+            var filesToDraw = new string?[clips.Count];
+            var foundSpeech = false;
+
+            for (var i = 0; i < clips.Count; i++)
+            {
+                if (!await ffmpeg.ExtractAudioAsync(inputPath, folder.File($"audio-{i}"), clips[i], cancellationToken))
+                    throw new ClipException(StatusCodes.Status422UnprocessableEntity, "Captions need a video with sound.");
+            }
+            speech.UseMinutes(clips.Sum(clip => clip.Length.TotalMinutes));
+
+            for (var i = 0; i < clips.Count; i++)
+            {
+                var words = await speech.ReadWordsAsync(folder.File($"audio-{i}"), request.CaptionLanguage, cancellationToken);
+                var (width, height) = await ffmpeg.GetClipSizeAsync(inputPath, clips[i], request.Format, cancellationToken);
+                var captions = CaptionText.Group(words, maxCharacters: height > width ? 36 : 70);
+                if (captions.Count == 0) continue;
+                foundSpeech = true;
+
+                if (request.Captions is CaptionChoice.SrtFile or CaptionChoice.Both)
+                    await System.IO.File.WriteAllTextAsync(Path.ChangeExtension(clipPaths[i], ".srt"), CaptionText.ToSrt(captions), cancellationToken);
+                if (request.Captions is CaptionChoice.OnVideo or CaptionChoice.Both)
+                {
+                    filesToDraw[i] = folder.File($"captions-{i}.ass");
+                    await System.IO.File.WriteAllTextAsync(filesToDraw[i]!, CaptionText.ToAss(captions, width, height), cancellationToken);
+                }
+            }
+
+            if (!foundSpeech)
+                throw new ClipException(StatusCodes.Status422UnprocessableEntity, "No speech was found, so captions could not be made.");
+            return filesToDraw;
         }
 
         /// <summary>Reads all clip times, adding every problem found to ModelState.</summary>

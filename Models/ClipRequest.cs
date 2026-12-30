@@ -16,6 +16,11 @@ namespace YouTubeClipDownloaderAPI.Models
 
         public ClipFormat Format { get; set; } = ClipFormat.Original;
 
+        public CaptionChoice Captions { get; set; } = CaptionChoice.None;
+
+        /// <summary>The language spoken in the video.</summary>
+        public CaptionLanguage CaptionLanguage { get; set; } = CaptionLanguage.Auto;
+
         public bool NormalizeAudio { get; set; } = false;
     }
 }

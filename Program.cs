@@ -15,6 +15,10 @@ var clipSettings = builder.Configuration.GetSection("Clips");
 builder.Services.Configure<ClipOptions>(clipSettings);
 builder.Services.AddSingleton<FfmpegService>();
 
+builder.Services.Configure<CaptionOptions>(builder.Configuration.GetSection("Captions"));
+builder.Services.AddHttpClient(nameof(SpeechService), client => client.Timeout = TimeSpan.FromSeconds(60));
+builder.Services.AddSingleton<SpeechService>();
+
 // Stop oversized uploads early, leaving 1 MB for the other form fields
 var limits = clipSettings.Get<ClipOptions>() ?? new ClipOptions();
 var maxRequestBytes = limits.MaxFileSizeBytes + 1024 * 1024;

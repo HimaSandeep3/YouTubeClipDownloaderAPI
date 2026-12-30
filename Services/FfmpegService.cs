@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Options;
 using YouTubeClipDownloaderAPI.Models;
 
@@ -48,23 +49,60 @@ namespace YouTubeClipDownloaderAPI.Services
                     : null;
         }
 
-        public async Task CreateClipAsync(string inputPath, string outputPath, ClipRange clip, ClipFormat format,
-            bool normalizeAudio, CancellationToken cancellationToken)
+        /// <summary>Saves the sound of a clip for SpeechAudio. Returns false when the video has no sound.</summary>
+        public async Task<bool> ExtractAudioAsync(string inputPath, string outputPath, ClipRange clip, CancellationToken cancellationToken)
         {
+            var (succeeded, _) = await RunAsync(options.Value.FfmpegPath,
+            [
+                "-nostdin", "-v", "error", "-y", .. SafeInput,
+                "-ss", Seconds(clip.Start), "-i", inputPath, "-t", Seconds(clip.Length),
+                "-map", "0:a:0", "-ac", "1", "-ar", $"{SpeechAudio.SampleRate}",
+                // Sound that starts late, or has gaps, is filled with silence to keep the caption times right
+                "-af", "aresample=async=1:first_pts=0",
+                "-f", "s16le", outputPath
+            ], options.Value.ClipTimeoutSeconds, cancellationToken);
+            return succeeded;
+        }
+
+        /// <summary>Returns the size of the finished clip, after any rotation or change of format.</summary>
+        public async Task<(int Width, int Height)> GetClipSizeAsync(string inputPath, ClipRange clip, ClipFormat format, CancellationToken cancellationToken)
+        {
+            var (_, output) = await RunAsync(options.Value.FfmpegPath,
+            [
+                "-nostdin", "-v", "error", .. SafeInput,
+                "-ss", Seconds(clip.Start), "-i", inputPath,
+                "-map", "0:V:0", "-vf", VideoFilter(format), "-frames:v", "1", "-f", "framecrc", "-"
+            ], options.Value.ProbeTimeoutSeconds, cancellationToken);
+
+            var size = Regex.Match(output, @"#dimensions 0: (\d+)x(\d+)");
+            if (!size.Success)
+                throw new ClipException(StatusCodes.Status422UnprocessableEntity, "The clip could not be created. The video may be damaged.");
+            return (int.Parse(size.Groups[1].Value, CultureInfo.InvariantCulture), int.Parse(size.Groups[2].Value, CultureInfo.InvariantCulture));
+        }
+
+        /// <param name="captionsPath">An ASS file to draw on the video, or null for no captions.</param>
+        public async Task CreateClipAsync(string inputPath, string outputPath, ClipRange clip, ClipFormat format,
+            string? captionsPath, bool normalizeAudio, CancellationToken cancellationToken)
+        {
+            // Only the file name is used, because a full Windows path has characters with a special meaning in filters
+            var filter = VideoFilter(format);
+            if (captionsPath is not null) filter += $",ass={Path.GetFileName(captionsPath)}:shaping=complex";
+
             // Encoding again, instead of copying, makes the cut exact and the MP4 playable on all common devices
             List<string> arguments =
             [
                 "-nostdin", "-v", "error", "-y", .. SafeInput,
                 "-ss", Seconds(clip.Start), "-i", inputPath, "-t", Seconds(clip.Length),
                 "-map", "0:V:0", "-map", "0:a:0?",
-                "-vf", VideoFilter(format),
+                "-vf", filter,
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "192k", "-ar", "48000"
             ];
             if (normalizeAudio) arguments.AddRange(["-af", "loudnorm"]);
             arguments.AddRange(["-movflags", "+faststart", outputPath]);
 
-            var (succeeded, _) = await RunAsync(options.Value.FfmpegPath, arguments, options.Value.ClipTimeoutSeconds, cancellationToken);
+            var (succeeded, _) = await RunAsync(options.Value.FfmpegPath, arguments, options.Value.ClipTimeoutSeconds, cancellationToken,
+                workingFolder: Path.GetDirectoryName(captionsPath));
             if (!succeeded || !File.Exists(outputPath))
                 throw new ClipException(StatusCodes.Status422UnprocessableEntity, "The clip could not be created. The video may be damaged.");
         }
@@ -92,10 +130,11 @@ namespace YouTubeClipDownloaderAPI.Services
         private static string Seconds(TimeSpan time) => time.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture);
 
         private async Task<(bool Succeeded, string Output)> RunAsync(string fileName, IEnumerable<string> arguments,
-            int timeoutSeconds, CancellationToken cancellationToken)
+            int timeoutSeconds, CancellationToken cancellationToken, string? workingFolder = null)
         {
             var startInfo = new ProcessStartInfo(fileName)
             {
+                WorkingDirectory = workingFolder ?? "",
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,

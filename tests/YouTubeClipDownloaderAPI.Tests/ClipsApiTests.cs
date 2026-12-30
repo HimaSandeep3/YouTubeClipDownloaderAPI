@@ -4,6 +4,9 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using YouTubeClipDownloaderAPI.Services;
 
 namespace YouTubeClipDownloaderAPI.Tests
 {
@@ -161,18 +164,77 @@ namespace YouTubeClipDownloaderAPI.Tests
             await AssertRejected(await app.Send("video.mp4", Encoding.ASCII.GetBytes(content)), HttpStatusCode.BadRequest, "could not be read as a video");
         }
 
+        [Fact]
+        public async Task ExplainsWhenCaptionsAreNotSetUp()
+        {
+            using var app = new ClipApp();
+            await AssertRejected(await app.Send("video.mp4", SomeBytes, ["0"], ["1"], captions: "OnVideo"),
+                HttpStatusCode.ServiceUnavailable, "Captions are not available");
+        }
+
+        [Fact]
+        public async Task MakesCaptionsForEveryClip()
+        {
+            Assert.SkipUnless(IsInstalled("ffmpeg"), "ffmpeg is not installed");
+            using var app = new ClipApp { CaptionKey = "test-key" };
+
+            // Sarvam accepts 30 seconds at a time, so the first clip is sent in two parts, split at the silence
+            var response = await app.Send("video.mp4", await CreateVideo(seconds: 40, sound: "0.3*sin(2000*t)*(1-between(t,24,25))"),
+                ["0", "36"], ["35", "39"], captions: "Both");
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            using var zip = new ZipArchive(await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken));
+            Assert.Equal(["clip-01_00-00-00_to_00-00-35.mp4", "clip-01_00-00-00_to_00-00-35.srt",
+                "clip-02_00-00-36_to_00-00-39.mp4", "clip-02_00-00-36_to_00-00-39.srt"], zip.Entries.Select(entry => entry.FullName).Order());
+            Assert.Equal(3, app.SpeechRequests);
+
+            using var reader = new StreamReader(zip.GetEntry("clip-01_00-00-00_to_00-00-35.srt")!.Open());
+            var srt = await reader.ReadToEndAsync(TestContext.Current.CancellationToken);
+            Assert.StartsWith("1\n00:00:01,000 --> 00:00:02,", srt);
+            Assert.Contains("2\n00:00:25,", srt);
+        }
+
+        [Theory]
+        [InlineData("0.3*sin(2000*t)", HttpStatusCode.Forbidden, HttpStatusCode.ServiceUnavailable, "Captions are not available", 1)]
+        [InlineData("0.3*sin(2000*t)", HttpStatusCode.TooManyRequests, HttpStatusCode.ServiceUnavailable, "Captions are not available", 2)]
+        [InlineData("0", HttpStatusCode.OK, HttpStatusCode.UnprocessableEntity, "No speech was found", 0)]
+        [InlineData(null, HttpStatusCode.OK, HttpStatusCode.UnprocessableEntity, "need a video with sound", 0)]
+        public async Task ExplainsWhenCaptionsFail(string? sound, HttpStatusCode speechStatus, HttpStatusCode expected, string message, int speechRequests)
+        {
+            Assert.SkipUnless(IsInstalled("ffmpeg"), "ffmpeg is not installed");
+            using var app = new ClipApp { CaptionKey = "test-key", SpeechStatus = speechStatus };
+
+            var response = await app.Send("video.mp4", await CreateVideo(seconds: 2, sound: sound), ["0"], ["1"], captions: "SrtFile");
+
+            await AssertRejected(response, expected, message);
+            Assert.Equal(speechRequests, app.SpeechRequests);
+        }
+
+        [Fact]
+        public async Task LimitsCaptionMinutesPerDay()
+        {
+            Assert.SkipUnless(IsInstalled("ffmpeg"), "ffmpeg is not installed");
+            using var app = new ClipApp { CaptionKey = "test-key", CaptionMinutesPerDay = 1 };
+            var video = await CreateVideo(seconds: 41, sound: "0.3*sin(2000*t)");
+
+            Assert.Equal(HttpStatusCode.OK, (await app.Send("video.mp4", video, ["0"], ["40"], captions: "SrtFile")).StatusCode);
+            await AssertRejected(await app.Send("video.mp4", video, ["0"], ["40"], captions: "SrtFile"),
+                HttpStatusCode.ServiceUnavailable, "Not enough caption minutes");
+        }
+
         private static async Task AssertRejected(HttpResponseMessage response, HttpStatusCode status, string message)
         {
             Assert.Equal(status, response.StatusCode);
             Assert.Contains(message, await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
         }
 
-        private static async Task<byte[]> CreateVideo(int seconds, string size = "320x240")
+        private static async Task<byte[]> CreateVideo(int seconds, string size = "320x240", string? sound = null)
         {
             var path = TempVideoPath();
             try
             {
-                await Run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", $"testsrc2=s={size}:d={seconds}", "-pix_fmt", "yuv444p", path);
+                string[] soundInput = sound is null ? [] : ["-f", "lavfi", "-i", $"aevalsrc='{sound}':d={seconds}"];
+                await Run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", $"testsrc2=s={size}:d={seconds}", .. soundInput, "-pix_fmt", "yuv444p", path]);
                 return await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken);
             }
             finally
@@ -209,22 +271,39 @@ namespace YouTubeClipDownloaderAPI.Tests
             (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
                 .Any(folder => File.Exists(Path.Combine(folder, program)) || File.Exists(Path.Combine(folder, program + ".exe")));
 
-        private sealed class ClipApp(params (string Name, string Value)[] settings) : IDisposable
+        private sealed class ClipApp : IDisposable
         {
-            private readonly WebApplicationFactory<Program> _app = new WebApplicationFactory<Program>().WithWebHostBuilder(host =>
+            private readonly WebApplicationFactory<Program> _app;
+            private int _speechRequests;
+
+            // Empty by default, so that a real key saved on this computer is never used by the tests
+            public string CaptionKey { get; init; } = "";
+            public int CaptionMinutesPerDay { get; init; } = 60;
+            public HttpStatusCode SpeechStatus { get; init; } = HttpStatusCode.OK;
+            public int SpeechRequests => _speechRequests;
+
+            public ClipApp(params (string Name, string Value)[] settings)
             {
-                foreach (var (name, value) in settings) host.UseSetting($"Clips:{name}", value);
-            });
+                _app = new WebApplicationFactory<Program>().WithWebHostBuilder(host =>
+                {
+                    foreach (var (name, value) in settings) host.UseSetting($"Clips:{name}", value);
+                    host.UseSetting("Captions:ApiKey", CaptionKey);
+                    host.UseSetting("Captions:MaxMinutesPerDay", $"{CaptionMinutesPerDay}");
+                    host.ConfigureTestServices(services => services.AddHttpClient(nameof(SpeechService))
+                        .ConfigurePrimaryHttpMessageHandler(() => new FakeSpeechServer(this)));
+                });
+            }
 
             public Task<HttpResponseMessage> Send(string? fileName, byte[] video, string? start = "0", string? end = "10") =>
                 Send(fileName, video, start is null ? [] : [start], end is null ? [] : [end]);
 
-            public Task<HttpResponseMessage> Send(string? fileName, byte[] video, string[] starts, string[] ends, string? format = null)
+            public Task<HttpResponseMessage> Send(string? fileName, byte[] video, string[] starts, string[] ends, string? format = null, string? captions = null)
             {
                 var form = new MultipartFormDataContent();
                 foreach (var start in starts) form.Add(new StringContent(start), "startTime");
                 foreach (var end in ends) form.Add(new StringContent(end), "endTime");
                 if (format is not null) form.Add(new StringContent(format), "format");
+                if (captions is not null) form.Add(new StringContent(captions), "captions");
                 if (fileName is not null)
                 {
                     var file = new ByteArrayContent(video);
@@ -235,6 +314,19 @@ namespace YouTubeClipDownloaderAPI.Tests
             }
 
             public void Dispose() => _app.Dispose();
+
+            private sealed class FakeSpeechServer(ClipApp app) : HttpMessageHandler
+            {
+                protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+                {
+                    Interlocked.Increment(ref app._speechRequests);
+                    Assert.Equal([app.CaptionKey], request.Headers.GetValues("api-subscription-key"));
+                    return Task.FromResult(new HttpResponseMessage(app.SpeechStatus)
+                    {
+                        Content = new StringContent("""{"transcript":"Hello","words":[{"text":"Hello","start":1.0,"end":1.5},{"text":"friends","start":null,"end":null}]}""")
+                    });
+                }
+            }
         }
     }
 }
