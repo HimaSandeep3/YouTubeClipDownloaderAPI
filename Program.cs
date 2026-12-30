@@ -29,18 +29,15 @@ builder.Services.AddProblemDetails();
 builder.Services.AddHealthChecks();
 builder.Services.AddRateLimiter(limiter => ClipLimits.Configure(limiter, limits));
 
-// CORS configuration for both local and deployed frontend
+// The addresses of the website. Set the live one with the Cors__Origins__0 environment variable.
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("AllowReactApp", policy =>
     {
-        policy.WithOrigins(
-                "http://localhost:5173",             // Local dev frontend
-                "https://youclipx.netlify.app" ,      // Deployed frontend on Netlify
-                "https://youclipxdev.netlify.app"
-            )
+        policy.WithOrigins(builder.Configuration.GetSection("Cors:Origins").Get<string[]>() ?? [])
             .AllowAnyHeader()
-            .AllowAnyMethod();
+            .AllowAnyMethod()
+            .WithExposedHeaders("Content-Disposition");
     });
 });
 

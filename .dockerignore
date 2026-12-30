@@ -3,5 +3,6 @@
 .git
 .vs
 tests
+web
 Dockerfile
 *.md
