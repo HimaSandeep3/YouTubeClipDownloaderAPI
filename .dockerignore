@@ -1,0 +1,10 @@
+**/bin
+**/obj
+.git
+.vs
+tests
+web
+Dockerfile
+*.md
+deploy
+netlify.toml

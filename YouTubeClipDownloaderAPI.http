@@ -1,6 +1,24 @@
-@YouTubeClipDownloaderAPI_HostAddress = http://localhost:5004
+@host = http://localhost:5004
 
-GET {{YouTubeClipDownloaderAPI_HostAddress}}/weatherforecast/
-Accept: application/json
+GET {{host}}/health
 
 ###
+
+# Put a video named sample.mp4 next to this file first
+POST {{host}}/api/clips
+Content-Type: multipart/form-data; boundary=clip
+
+--clip
+Content-Disposition: form-data; name="startTime"
+
+0:05
+--clip
+Content-Disposition: form-data; name="endTime"
+
+0:15
+--clip
+Content-Disposition: form-data; name="video"; filename="sample.mp4"
+Content-Type: video/mp4
+
+< ./sample.mp4
+--clip--
