@@ -6,3 +6,5 @@ tests
 web
 Dockerfile
 *.md
+deploy
+netlify.toml
