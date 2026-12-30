@@ -1,0 +1,33 @@
+# Runs the website and the API together on http://localhost:8080
+name: clipmaker
+
+services:
+  api:
+    build: ..
+    restart: unless-stopped
+    environment:
+      Captions__ApiKey: ${SARVAM_API_KEY:-}
+      # Suits 2 CPUs: one clip at a time, with longer to finish
+      Clips__MaxParallelJobs: 1
+      Clips__MaxQueueSeconds: 300
+      Clips__ClipTimeoutSeconds: 600
+      # Visitors all share one address behind the Codespaces link, so they share this limit
+      Clips__ClipsPerVisitor: 30
+
+  web:
+    build:
+      context: ../web
+      dockerfile_inline: |
+        FROM node:24-alpine AS build
+        WORKDIR /web
+        COPY package*.json ./
+        RUN npm ci
+        COPY . .
+        RUN npm run build
+
+        FROM caddy:2
+        COPY --from=build /web/dist /srv
+    restart: unless-stopped
+    depends_on: [api]
+    ports: ["8080:8080"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro"]
