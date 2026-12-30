@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -21,6 +23,48 @@ namespace YouTubeClipDownloaderAPI.Tests
         {
             using var app = new ClipApp();
             await AssertRejected(await app.Send("video.mp4", SomeBytes, start, end), HttpStatusCode.BadRequest, message);
+        }
+
+        [Theory]
+        [InlineData(new[] { "0", "5" }, new[] { "10" }, "Every clip needs")]
+        [InlineData(new[] { "0", "9" }, new[] { "10", "5" }, "Clip 2: The end time must be after")]
+        [InlineData(new[] { "0", "" }, new[] { "10", "5" }, "Clip 2: Use seconds")]
+        [InlineData(new[] { "0", "0", "0" }, new[] { "9:00", "9:00", "9:00" }, "together can be up to 20 minutes")]
+        [InlineData(new[] { "0", "0", "0", "0" }, new[] { "1", "1", "1", "1" }, "up to 3 clips")]
+        public async Task RejectsInvalidClipLists(string[] starts, string[] ends, string message)
+        {
+            using var app = new ClipApp(("MaxClips", "3"));
+            await AssertRejected(await app.Send("video.mp4", SomeBytes, starts, ends), HttpStatusCode.BadRequest, message);
+        }
+
+        [Fact]
+        public async Task ReportsEveryInvalidClip()
+        {
+            using var app = new ClipApp();
+            var response = await app.Send("video.mp4", SomeBytes, ["abc", "0", "9"], ["5", "5", "2"]);
+            await AssertRejected(response, HttpStatusCode.BadRequest, "Clip 1:");
+            await AssertRejected(response, HttpStatusCode.BadRequest, "Clip 3:");
+        }
+
+        [Fact]
+        public async Task ReturnsOneMp4OrAZipOfClips()
+        {
+            Assert.SkipUnless(IsInstalled("ffmpeg"), "ffmpeg is not installed");
+            var video = await CreateVideo(seconds: 6);
+            using var app = new ClipApp();
+
+            var one = await app.Send("video.mp4", video, "1", "2");
+            Assert.Equal("video/mp4", one.Content.Headers.ContentType?.MediaType);
+
+            var several = await app.Send("video.mp4", video, ["0", "0:03"], ["2", "0:06"]);
+            Assert.Equal("application/zip", several.Content.Headers.ContentType?.MediaType);
+            using var zip = new ZipArchive(await several.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken));
+            Assert.Equal(["clip-01_00-00-00_to_00-00-02.mp4", "clip-02_00-00-03_to_00-00-06.mp4"],
+                zip.Entries.Select(entry => entry.FullName).Order());
+            Assert.All(zip.Entries, entry => Assert.True(entry.Length > 0));
+
+            var tooLate = await app.Send("video.mp4", video, ["0", "20"], ["2", "25"]);
+            await AssertRejected(tooLate, HttpStatusCode.BadRequest, "Clip 2: The start time is after the end of the video");
         }
 
         [Theory]
@@ -88,6 +132,21 @@ namespace YouTubeClipDownloaderAPI.Tests
             Assert.Contains(message, await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
         }
 
+        private static async Task<byte[]> CreateVideo(int seconds)
+        {
+            var path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.mp4");
+            try
+            {
+                using var process = Process.Start("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", $"testsrc2=s=320x240:d={seconds}", path]);
+                await process.WaitForExitAsync(TestContext.Current.CancellationToken);
+                return await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken);
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+        }
+
         private static bool IsInstalled(string program) =>
             (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
                 .Any(folder => File.Exists(Path.Combine(folder, program)) || File.Exists(Path.Combine(folder, program + ".exe")));
@@ -99,11 +158,14 @@ namespace YouTubeClipDownloaderAPI.Tests
                 foreach (var (name, value) in settings) host.UseSetting($"Clips:{name}", value);
             });
 
-            public Task<HttpResponseMessage> Send(string? fileName, byte[] video, string? start = "0", string? end = "10")
+            public Task<HttpResponseMessage> Send(string? fileName, byte[] video,             string? start = "0", string? end = "10") =>
+                            Send(fileName, video, start is null ? [] : [start], end is null ? [] : [end]);
+
+                        public Task<HttpResponseMessage> Send(string? fileName, byte[] video, string[] starts, string[] ends)
             {
                 var form = new MultipartFormDataContent();
-                if (start is not null) form.Add(new StringContent(start), "startTime");
-                if (end is not null) form.Add(new StringContent(end), "endTime");
+                            foreach (var start in starts) form.Add(new StringContent(start), "startTime");
+                            foreach (var end in ends) form.Add(new StringContent(end), "endTime");
                 if (fileName is not null)
                 {
                     var file = new ByteArrayContent(video);

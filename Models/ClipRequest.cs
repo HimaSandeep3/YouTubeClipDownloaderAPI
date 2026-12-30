@@ -7,11 +7,12 @@ namespace YouTubeClipDownloaderAPI.Models
         [Required]
         public IFormFile? Video { get; set; }
 
+        /// <summary>One start time per clip. The first start time belongs to the first end time, and so on.</summary>
         [Required]
-        public string? StartTime { get; set; }
+        public List<string?>? StartTime { get; set; }
 
         [Required]
-        public string? EndTime { get; set; }
+        public List<string?>? EndTime { get; set; }
 
         public bool NormalizeAudio { get; set; } = false;
     }

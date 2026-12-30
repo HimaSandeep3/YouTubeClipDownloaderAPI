@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using YouTubeClipDownloaderAPI.Models;
@@ -12,21 +13,16 @@ namespace YouTubeClipDownloaderAPI.Controllers
         // Browsers round the video length, so an end time slightly past the end is accepted
         private static readonly TimeSpan EndTolerance = TimeSpan.FromSeconds(0.5);
 
+        /// <summary>Returns an MP4 for one clip, or a ZIP file for several clips.</summary>
         [HttpPost]
         [Consumes("multipart/form-data")]
-        public async Task<IActionResult> CreateClip([FromForm] ClipRequest request, CancellationToken cancellationToken)
+        public async Task<IActionResult> CreateClips([FromForm] ClipRequest request, CancellationToken cancellationToken)
         {
             var limits = options.Value;
             var video = request.Video!;
 
-            if (!ClipTime.TryParse(request.StartTime, out var start))
-                return Invalid(nameof(request.StartTime), ClipTime.FormatHelp);
-            if (!ClipTime.TryParse(request.EndTime, out var end))
-                return Invalid(nameof(request.EndTime), ClipTime.FormatHelp);
-            if (end <= start)
-                return Invalid(nameof(request.EndTime), "The end time must be after the start time.");
-            if (end - start > TimeSpan.FromMinutes(limits.MaxClipMinutes))
-                return Invalid(nameof(request.EndTime), $"A clip can be up to {limits.MaxClipMinutes} minutes long.");
+            var clips = ReadClips(request.StartTime!, request.EndTime!);
+            if (!ModelState.IsValid) return ValidationProblem();
 
             if (video.Length == 0)
                 return Invalid(nameof(request.Video), "The video file is empty.");
@@ -41,7 +37,8 @@ namespace YouTubeClipDownloaderAPI.Controllers
 
             // The uploaded file name is never used on disk
             var inputPath = folder.File("input");
-            var outputPath = folder.File("clip.mp4");
+            var clipsFolder = Directory.CreateDirectory(folder.File("clips")).FullName;
+            var clipPaths = clips.Select((clip, index) => Path.Combine(clipsFolder, FileName(clip, index))).ToList();
 
             try
             {
@@ -55,16 +52,29 @@ namespace YouTubeClipDownloaderAPI.Controllers
                         return Invalid(nameof(request.Video), $"The file could not be read as a video. {FfmpegService.TypeHelp}");
                     if (duration > TimeSpan.FromMinutes(limits.MaxVideoMinutes))
                         return Invalid(nameof(request.Video), $"The video can be up to {limits.MaxVideoMinutes} minutes long.");
-                    if (start >= duration)
-                        return Invalid(nameof(request.StartTime), "The start time is after the end of the video.");
-                    if (end > duration + EndTolerance)
-                        return Invalid(nameof(request.EndTime), "The end time is after the end of the video.");
 
-                    await ffmpeg.CreateClipAsync(inputPath, outputPath, start, end - start, request.NormalizeAudio, cancellationToken);
+                    for (var i = 0; i < clips.Count; i++)
+                    {
+                        if (clips[i].Start >= duration)
+                            AddClipError(nameof(request.StartTime), i, clips.Count, "The start time is after the end of the video.");
+                        else if (clips[i].End > duration + EndTolerance)
+                            AddClipError(nameof(request.EndTime), i, clips.Count, "The end time is after the end of the video.");
+                    }
+                    if (!ModelState.IsValid) return ValidationProblem();
+
+                    for (var i = 0; i < clips.Count; i++)
+                        await ffmpeg.CreateClipAsync(inputPath, clipPaths[i], clips[i].Start, clips[i].Length, request.NormalizeAudio, cancellationToken);
                 }
 
                 System.IO.File.Delete(inputPath);
-                return PhysicalFile(outputPath, "video/mp4", $"clip-{DateTime.UtcNow:yyyyMMdd-HHmmss}.mp4");
+                var time = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss");
+                if (clips.Count == 1)
+                    return PhysicalFile(clipPaths[0], "video/mp4", $"clip-{time}.mp4");
+
+                // Videos are already compressed, so compressing them again would only take time
+                var zipPath = folder.File("clips.zip");
+                await ZipFile.CreateFromDirectoryAsync(clipsFolder, zipPath, CompressionLevel.NoCompression, includeBaseDirectory: false, cancellationToken);
+                return PhysicalFile(zipPath, "application/zip", $"clips-{time}.zip");
             }
             catch (ClipException ex)
             {
@@ -72,10 +82,57 @@ namespace YouTubeClipDownloaderAPI.Controllers
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                logger.LogInformation("The visitor left before the clip was ready");
+                logger.LogInformation("The visitor left before the clips were ready");
                 return new EmptyResult();
             }
         }
+
+        /// <summary>Reads all clip times, adding every problem found to ModelState.</summary>
+        private List<ClipRange> ReadClips(List<string?> startTimes, List<string?> endTimes)
+        {
+            const string startField = nameof(ClipRequest.StartTime), endField = nameof(ClipRequest.EndTime);
+            var limits = options.Value;
+            var clips = new List<ClipRange>();
+
+            if (startTimes.Count != endTimes.Count)
+            {
+                ModelState.AddModelError(endField, "Every clip needs a start time and an end time.");
+                return clips;
+            }
+            if (startTimes.Count > limits.MaxClips)
+            {
+                ModelState.AddModelError(startField, $"You can make up to {limits.MaxClips} clips at once.");
+                return clips;
+            }
+
+            for (var i = 0; i < startTimes.Count; i++)
+            {
+                var startIsValid = ClipTime.TryParse(startTimes[i], out var start);
+                var endIsValid = ClipTime.TryParse(endTimes[i], out var end);
+
+                if (!startIsValid) AddClipError(startField, i, startTimes.Count, ClipTime.FormatHelp);
+                if (!endIsValid) AddClipError(endField, i, startTimes.Count, ClipTime.FormatHelp);
+                if (!startIsValid || !endIsValid) continue;
+
+                if (end <= start)
+                    AddClipError(endField, i, startTimes.Count, "The end time must be after the start time.");
+                else if (end - start > TimeSpan.FromMinutes(limits.MaxClipMinutes))
+                    AddClipError(endField, i, startTimes.Count, $"A clip can be up to {limits.MaxClipMinutes} minutes long.");
+                else
+                    clips.Add(new ClipRange(start, end));
+            }
+
+            if (clips.Sum(clip => clip.Length.TotalMinutes) > limits.MaxTotalClipMinutes)
+                ModelState.AddModelError(endField, $"All clips together can be up to {limits.MaxTotalClipMinutes} minutes long.");
+            return clips;
+        }
+
+        // For example clip-02_00-01-30_to_00-02-00.mp4, so the clips are easy to tell apart
+        private static string FileName(ClipRange clip, int index) =>
+            $@"clip-{index + 1:00}_{clip.Start:hh\-mm\-ss}_to_{clip.End:hh\-mm\-ss}.mp4";
+
+        private void AddClipError(string field, int index, int count, string message) =>
+            ModelState.AddModelError($"{field}[{index}]", count == 1 ? message : $"Clip {index + 1}: {message}");
 
         private ActionResult Invalid(string field, string message)
         {
